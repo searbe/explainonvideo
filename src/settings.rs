@@ -66,8 +66,12 @@ fn with<R>(f: impl FnOnce(&mut Map<String, Value>) -> R) -> R {
     VALUES.with(|v| {
         let mut v = v.borrow_mut();
         let map = v.get_or_insert_with(|| {
-            std::fs::read_to_string(file()).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok())
-                .and_then(|v| v.as_object().cloned()).unwrap_or_default()
+            let mut map = std::fs::read_to_string(file()).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok())
+                .and_then(|v| v.as_object().cloned()).unwrap_or_default();
+            // The microphone and camera start off every time, whatever they were when the app last closed.
+            map.remove("mic");
+            map.remove("camera");
+            map
         });
         f(map)
     })
