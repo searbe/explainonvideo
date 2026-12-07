@@ -258,6 +258,33 @@ fn cache_for(path: &Path) -> PathBuf {
     settings::cache_dir().join("thumbs").join(format!("{:016x}", h.finish()))
 }
 
+const CACHE_KEEP: std::time::Duration = std::time::Duration::from_secs(14 * 24 * 3600);
+
+/// Marks this video's cache folder as used now, and removes the folders of videos not opened for `CACHE_KEEP`
+/// (each can hold a playable copy of a gigabyte or more, and an edited video gets a new folder).
+fn tidy_cache(keep: &Path) {
+    let _ = std::fs::create_dir_all(keep);
+    let _ = std::fs::write(keep.join("used"), "1");
+    let keep = keep.to_path_buf();
+    std::thread::spawn(move || { // (deleting gigabytes shouldn't hold up the window)
+        if let Some(root) = keep.parent() {
+            drop_stale(root, &keep, CACHE_KEEP);
+        }
+    });
+}
+
+fn drop_stale(root: &Path, keep: &Path, max_age: std::time::Duration) {
+    let Ok(folders) = std::fs::read_dir(root) else { return };
+    for folder in folders.flatten().map(|f| f.path()).filter(|p| p.is_dir() && p != keep) {
+        // (folders from before the "used" mark go by their own date)
+        let last = std::fs::metadata(folder.join("used")).or_else(|_| std::fs::metadata(&folder))
+            .and_then(|m| m.modified());
+        if last.is_ok_and(|t| t.elapsed().is_ok_and(|age| age > max_age)) {
+            let _ = std::fs::remove_dir_all(&folder);
+        }
+    }
+}
+
 fn keyhint(b: &gtk::Button, key: &str) {
     if let Some(bx) = b.child().and_then(|c| c.downcast::<gtk::Box>().ok()) {
         bx.pack_start(&d::classes(gtk::Label::new(Some(key)), &["keyhint"]), false, false, 0);
@@ -454,6 +481,7 @@ impl Editor {
         e.export_row.hide();
         e.changed(false);
         e.seek(0.0);
+        tidy_cache(&cache_for(&e.path));
         e.start_player();
         e.make_thumbs();
         e.make_wave();
@@ -1398,4 +1426,32 @@ pub fn drive_export() {
         e.toggle_crop();
         e.export();
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, SystemTime};
+
+    #[test]
+    fn drop_stale_removes_only_folders_unused_for_longer_than_the_limit() {
+        let root = std::env::temp_dir().join(format!("eov-cache-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let old = SystemTime::now() - Duration::from_secs(30 * 24 * 3600);
+        let folder = |name: &str, used: Option<SystemTime>| {
+            let dir = root.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("proxy.mkv"), "x").unwrap();
+            if let Some(t) = used {
+                std::fs::File::create(dir.join("used")).unwrap().set_modified(t).unwrap();
+            }
+            dir
+        };
+        let (stale, fresh) = (folder("stale", Some(old)), folder("fresh", Some(SystemTime::now())));
+        let (unmarked, open) = (folder("unmarked", None), folder("open", Some(old)));
+        drop_stale(&root, &open, CACHE_KEEP);
+        assert!(!stale.exists());
+        assert!(fresh.exists() && unmarked.exists() && open.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
